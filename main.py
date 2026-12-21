@@ -17,7 +17,7 @@ import ctypes
 import math
 
 ssl._create_default_https_context = ssl._create_unverified_context
-APP_VERSION = "2.4.6"
+APP_VERSION = "2.4.7"
 GITHUB_REPO = "mathced-com/CYT_YTDL"
 
 # ===========================================================================
@@ -1377,8 +1377,20 @@ class YouTubeDownloaderGUI:
                     f"字幕檔案已成功下載！\n\n語言：{sel_display}\n儲存至：\n{save_dir}"
                 ))
             except Exception as e:
-                self.root.after(0, lambda: self.update_progress_ui(0, "字幕下載失敗", "red"))
-                self.root.after(0, lambda: messagebox.showerror("錯誤", f"下載字幕失敗：\n{e}"))
+                err_str = str(e)
+                if "429" in err_str or "too many requests" in err_str.lower():
+                    friendly_msg = (
+                        f"YouTube 字幕請求遭到暫時限制 (HTTP 429: Too Many Requests)。\n\n"
+                        f"建議解決方式：\n"
+                        f"1. 在下方「Cookies 來源」選擇已登入 YouTube 的瀏覽器 (如 Chrome / Edge) 後重試\n"
+                        f"2. 稍待幾分鐘後再重新嘗試下載字幕\n\n"
+                        f"原始訊息：{err_str}"
+                    )
+                    self.root.after(0, lambda: self.update_progress_ui(0, "字幕下載受限 (HTTP 429)", "orange"))
+                    self.root.after(0, lambda m=friendly_msg: messagebox.showwarning("字幕下載受限", m))
+                else:
+                    self.root.after(0, lambda: self.update_progress_ui(0, "字幕下載失敗", "red"))
+                    self.root.after(0, lambda m=err_str: messagebox.showerror("錯誤", f"下載字幕失敗：\n{m}"))
                 
         threading.Thread(target=run_sub_download, daemon=True).start()
 
@@ -2116,16 +2128,18 @@ class YouTubeDownloaderGUI:
                     'format': 'srt'
                 })
 
-        # 定義單個項目的下載執行函數，回傳 (idx, success_status, err_msg)
+        # 定義單個項目的下載執行函數，回傳 (idx, success_status, err_msg, sub_skipped)
         def download_single_item(item_info):
             idx, url = item_info
             
             # 若已取消，直接回傳
             if self.is_cancelled:
-                return idx, False, "使用者手動取消"
+                return idx, False, "使用者手動取消", False
                 
             # 建立該項目的專屬配置
-            item_opts = ydl_opts.copy()
+            item_opts = item_opts_base = ydl_opts.copy()
+            if 'postprocessors' in ydl_opts:
+                item_opts['postprocessors'] = list(ydl_opts['postprocessors'])
             item_opts['progress_hooks'] = [self.make_progress_hook(idx)]
             
             # 增加 Cookies 支援
@@ -2145,40 +2159,77 @@ class YouTubeDownloaderGUI:
                 lbl = self.playlist_status_labels[idx]
                 if lbl and lbl.winfo_exists():
                     self.root.after(0, lambda: lbl.config(text="⚡ 連線下載中", fg="blue"))
-                    
+
+            def _strip_subtitles_opts(opts):
+                cleaned = opts.copy()
+                for k in ('writesubtitles', 'writeautomaticsub', 'subtitleslangs', 'subtitlesformat'):
+                    cleaned.pop(k, None)
+                if 'postprocessors' in cleaned:
+                    cleaned['postprocessors'] = [
+                        pp for pp in cleaned['postprocessors']
+                        if pp.get('key') != 'FFmpegSubtitlesConvertor'
+                    ]
+                return cleaned
+
+            def _exec_ytdlp(opts):
+                fp = None
+                info = None
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    if info:
+                        if 'requested_downloads' in info and info['requested_downloads']:
+                            fp = info['requested_downloads'][0].get('filepath')
+                        else:
+                            fp = info.get('filepath') or ydl.prepare_filename(info)
+                return info, fp
+
             # 連線與下載
+            download_info = None
             filepath = None
             err_msg = ""
+            sub_skipped = False
+            current_opts = item_opts
             try:
-                with yt_dlp.YoutubeDL(item_opts) as ydl:
-                    download_info = ydl.extract_info(url, download=True)
-                    if download_info:
-                        if 'requested_downloads' in download_info and download_info['requested_downloads']:
-                            filepath = download_info['requested_downloads'][0].get('filepath')
-                        else:
-                            filepath = download_info.get('filepath') or ydl.prepare_filename(download_info)
+                download_info, filepath = _exec_ytdlp(current_opts)
                 ret_code = 0
             except Exception as e:
-                # 智慧容錯：如果是 YouTube 且 Cookies 下載階段報錯，嘗試不帶 Cookies 重試
-                if use_cookies and ("youtube.com" in url or "youtu.be" in url) and ("cookie" in str(e).lower() or "dpapi" in str(e).lower() or "not copy" in str(e).lower()):
+                err_str = str(e)
+                ret_code = -1
+                err_msg = err_str
+
+                # 智慧容錯 1：如果是 YouTube 且 Cookies 下載階段報錯，嘗試不帶 Cookies 重試
+                if use_cookies and ("youtube.com" in url or "youtu.be" in url) and ("cookie" in err_str.lower() or "dpapi" in err_str.lower() or "not copy" in err_str.lower()):
                     try:
-                        temp_opts = item_opts.copy()
-                        if "cookiesfrombrowser" in temp_opts: del temp_opts['cookiesfrombrowser']
-                        if "cookiefile" in temp_opts: del temp_opts['cookiefile']
-                        with yt_dlp.YoutubeDL(temp_opts) as ydl:
-                            download_info = ydl.extract_info(url, download=True)
-                            if download_info:
-                                if 'requested_downloads' in download_info and download_info['requested_downloads']:
-                                    filepath = download_info['requested_downloads'][0].get('filepath')
-                                else:
-                                    filepath = download_info.get('filepath') or ydl.prepare_filename(download_info)
+                        current_opts = current_opts.copy()
+                        current_opts.pop('cookiesfrombrowser', None)
+                        current_opts.pop('cookiefile', None)
+                        download_info, filepath = _exec_ytdlp(current_opts)
                         ret_code = 0
+                        err_msg = ""
                     except Exception as ex:
+                        err_str = str(ex)
+                        err_msg = err_str
+
+                # 智慧容錯 2：若啟用字幕下載且遇到字幕抓取失敗 / HTTP 429 限制，自動略過字幕並繼續下載影片
+                err_low = err_str.lower()
+                has_sub_enabled = bool(current_opts.get('writesubtitles') or current_opts.get('writeautomaticsub'))
+                is_sub_or_429_err = ("subtitle" in err_low) or ("429" in err_low) or ("too many requests" in err_low)
+                if ret_code != 0 and not self.is_cancelled and has_sub_enabled and is_sub_or_429_err:
+                    try:
+                        if self.is_playlist and hasattr(self, 'playlist_status_labels') and len(self.playlist_status_labels) > idx:
+                            lbl = self.playlist_status_labels[idx]
+                            if lbl and lbl.winfo_exists():
+                                self.root.after(0, lambda: lbl.config(text="⚠️ 字幕受限，改下載影片", fg="orange"))
+                        elif not self.is_playlist:
+                            self.root.after(0, lambda: self.update_progress_ui(0, "字幕受 YouTube 限制 (429)，已自動略過字幕繼續下載影片...", "orange"))
+                        no_sub_opts = _strip_subtitles_opts(current_opts)
+                        download_info, filepath = _exec_ytdlp(no_sub_opts)
+                        ret_code = 0
+                        err_msg = ""
+                        sub_skipped = True
+                    except Exception as ex2:
                         ret_code = -1
-                        err_msg = str(ex)
-                else:
-                    ret_code = -1
-                    err_msg = str(e)
+                        err_msg = str(ex2)
                     
             if ret_code == 0 and filepath and os.path.exists(filepath):
                 # 取得實際下載的視訊解析度高度 (height)
@@ -2196,7 +2247,12 @@ class YouTubeDownloaderGUI:
                         actual_height = download_info.get('height')
 
                 # 標記為「已完成」
-                res_tag = f" ({actual_height}p)" if actual_height else ""
+                res_parts = []
+                if actual_height:
+                    res_parts.append(f"{actual_height}p")
+                if sub_skipped:
+                    res_parts.append("略過字幕")
+                res_tag = f" ({', '.join(res_parts)})" if res_parts else ""
                 if self.is_playlist and hasattr(self, 'playlist_status_labels') and len(self.playlist_status_labels) > idx:
                     lbl = self.playlist_status_labels[idx]
                     if lbl and lbl.winfo_exists():
@@ -2220,17 +2276,18 @@ class YouTubeDownloaderGUI:
                 except Exception:
                     pass
 
-                return idx, True, None
+                return idx, True, None, sub_skipped
             else:
                 # 標記為「失敗」
                 if self.is_playlist and hasattr(self, 'playlist_status_labels') and len(self.playlist_status_labels) > idx:
                     lbl = self.playlist_status_labels[idx]
                     if lbl and lbl.winfo_exists():
                         self.root.after(0, lambda: lbl.config(text="❌ 下載失敗", fg="red"))
-                return idx, False, err_msg
+                return idx, False, err_msg, False
 
         import concurrent.futures
         success_count = 0
+        sub_skipped_count = 0
         failed_errors = []
         
         try:
@@ -2241,10 +2298,12 @@ class YouTubeDownloaderGUI:
                 
                 # 監聽完成情況
                 for future in concurrent.futures.as_completed(futures):
-                    idx, success, item_err = future.result()
+                    idx, success, item_err, item_sub_skipped = future.result()
                     self.current_download_index += 1
                     if success:
                         success_count += 1
+                        if item_sub_skipped:
+                            sub_skipped_count += 1
                     elif item_err:
                         failed_errors.append(item_err)
                         
@@ -2276,6 +2335,20 @@ class YouTubeDownloaderGUI:
                     self.root.after(0, lambda: self.update_progress_ui(0, f"開始依章節分割 ({len(chapters_copy)} 個章節)...", "purple"))
                     self._split_by_chapters(filepath_copy, chapters_copy, title_copy, save_dir)
                 else:
+                    sub_warn_msg = ""
+                    if sub_skipped_count > 0:
+                        if total == 1:
+                            sub_warn_msg = (
+                                "\n\n⚠️ 字幕提醒：字幕因 YouTube 請求限制 (HTTP 429) 無法取得，"
+                                "已自動略過字幕並順利完成影片下載。\n"
+                                "（建議稍後再試，或在下方「Cookies 來源」選擇已登入瀏覽器後單獨下載字幕）"
+                            )
+                        else:
+                            sub_warn_msg = (
+                                f"\n\n⚠️ 字幕提醒：有 {sub_skipped_count} 部影片的字幕因 YouTube 請求限制 (HTTP 429) 無法取得，"
+                                f"已自動略過字幕並順利完成影片下載。"
+                            )
+
                     if success_count == total:
                         res_info = ""
                         if not self.is_playlist and hasattr(self, '_downloaded_resolution') and self._downloaded_resolution:
@@ -2285,10 +2358,10 @@ class YouTubeDownloaderGUI:
                             else:
                                 res_info = f"\n\n影片畫質：{h}p"
                         self.root.after(0, lambda: self.update_progress_ui(100.0, f"所有任務皆已處理完成！({success_count}/{total})", "green"))
-                        self.root.after(0, lambda msg=res_info: messagebox.showinfo("成功", f"全部下載完畢！\n共成功下載 {success_count} / {total} 部影音。{msg}\n\n儲存至：\n{save_dir}"))
+                        self.root.after(0, lambda msg=res_info, sw=sub_warn_msg: messagebox.showinfo("成功", f"全部下載完畢！\n共成功下載 {success_count} / {total} 部影音。{msg}{sw}\n\n儲存至：\n{save_dir}"))
                     elif success_count > 0:
                         self.root.after(0, lambda: self.update_progress_ui(100.0, f"下載處理完畢：部分成功 ({success_count}/{total})", "orange"))
-                        self.root.after(0, lambda: messagebox.showwarning("部分完成", f"下載處理完畢！\n共成功下載 {success_count} / {total} 部影音。\n（部分項目下載失敗，請檢查網路或稍後重試）\n儲存至：\n{save_dir}"))
+                        self.root.after(0, lambda sw=sub_warn_msg: messagebox.showwarning("部分完成", f"下載處理完畢！\n共成功下載 {success_count} / {total} 部影音。\n（部分項目下載失敗，請檢查網路或稍後重試）{sw}\n\n儲存至：\n{save_dir}"))
                     else:
                         self.root.after(0, lambda: self.update_progress_ui(0, f"下載失敗 (0/{total})", "red"))
                         detail_msg = ""
